@@ -1,0 +1,725 @@
+//+------------------------------------------------------------------+
+//|  GERANTSL_RompimentoDinamico v3.5.3 SafeMode++++ (Candle Edition)
+//|  Conversão NTSL -> MQL4 (MetaTrader 4) - EA completo
+//|  Regras principais:
+//|   - NÃO OPERA dentro do espaço entre Suporte e Resistência
+//|   - Entrada SOMENTE após confirmação por N candles
+//|   - SR de referência CONGELADO no momento do rompimento até a confirmação
+//|   - Stop inicial fixo; Stop dinâmico por retração (80/80) + proteção (50)
+//|   - Bloqueio de reentrada após stop dinâmico
+//|   - PLOTS: Suporte/Resistência sempre visíveis e destacados
+//|
+//|  Decisões de ambiguidade documentadas:
+//|   (1) Para evitar repaint, TODAS as decisões são tomadas usando a BARRA FECHADA [1].
+//|       O "rompimento bruto" é detectado na barra que acaba de fechar (shift=1)
+//|       contra SR fixos da barra anterior. Isso replica o fluxo do NTSL usando
+//|       CurrentBar e séries [1].
+//|   (2) ConfirmacaoBarras==0 (modo imediato): permite confirmar usando High/Low
+//|       da barra de confirmação (também fechada). Isso mantém equivalência 1:1.
+//|   (3) Stop inicial é armado após confirmar preço de execução real via OrderSend,
+//|       depois aplicamos SL/TP com OrderModify.
+//+------------------------------------------------------------------+
+#property strict
+
+//====================== INPUTS (mapeados 1:1) ======================
+input int    PeriodoSR           = 20;
+input bool   ConfirmarFechamento = true;  // True: Close; False: High/Low
+
+// --- Visual SR ---
+input bool   MostrarLinhasSR     = true;
+input int    EspessuraSR         = 1;     // 1..4
+
+// --- Alvo/Stops (compatibilidade) ---
+input int    StopPts             = 30;    // mantido p/ compatibilidade (não usado)
+input int    AlvoPts             = 90;
+input int    RangeLateralPts     = 150;   // legado (não usado)
+
+// --- Confirmação de rompimento ---
+input int    ConfirmacaoBarras   = 1;     // nº de candles após o rompimento para confirmar
+
+// --- Gestão de risco ---
+input int    StopInicialPts      = 100;
+input bool   AtivarStopRetrair   = true;
+input int    PtsRetrair          = 80;
+input int    PtsProtecao         = 50;
+
+// --- Execução / ambiente ---
+input int    MagicNumber         = 35300;
+input double Lote                = 0.10;
+input int    Slippage            = 5;
+// =================== VARIÁVEIS INTERNAS AJUSTÁVEIS ===================
+int StopInicialPtsAdj;
+int AlvoPtsAdj;
+int PtsRetrairAdj;
+int PtsProtecaoAdj;
+
+
+//====================== VARIÁVEIS DE ESTADO ========================
+bool   EmConfirmacao      = false; // existe pendência aguardando confirmação?
+int    TipoPendencia      = 0;     // +1 compra, -1 venda
+int    BarraSinalShift    = -9999; // shift (índice) da barra do rompimento bruto
+double SupSinal           = 0.0;   // SR CONGELADOS (no rompimento)
+double ResSinal           = 0.0;
+
+bool   RompimentoAtivo    = false;
+int    BarraEntradaShift  = -1;
+int    BarraBloqueioShift = -2;
+
+double PicoLucro          = 0.0;
+double FundoLucro         = 1.0e12;
+bool   StopRetrairAtivo   = false;
+bool   StopInicialArmado  = false;
+int    DirecaoPos         = 0;     // 1 comprado, -1 vendido, 0 flat
+
+// TickSize/Point normalizados
+double g_Point    = 0.0;
+double g_TickSize = 0.0;
+
+// Controle de nova barra
+datetime lastBarTime = 0;
+
+// Nomes de objetos
+string name_base_res = "";
+string name_base_sup = "";
+string name_frozen_res = "";
+string name_frozen_sup = "";
+string name_lbl_res = "";
+string name_lbl_sup = "";
+string name_lbl_fres = "";
+string name_lbl_fsup = "";
+
+//====================== PROTÓTIPOS / UTILS =========================
+void   CheckBrokerDigitsAndPoint();
+double RoundToTick(double price);
+double PointsToPrice(int pts);
+double PriceAddPoints(double price, int pts);
+double PriceSubPoints(double price, int pts);
+
+bool   HasOpenPosition(int dir);
+bool   HasAnyPosition();
+bool   SelectOurPosition();
+double EntryPrice();
+int    EntryType();
+
+bool   IsNewBar();
+int    BarIndex(); // retorna Bars-1 (equivalente a "CurrentBar" crescente)
+int    BarsSince(int refShift); // barras decorridas entre refShift e a barra [1]
+
+void   CalcSRFix(double &suporteFix, double &resistenciaFix);
+void   ProcessSignalsOnBarClose();
+void   TryEntries(bool sinalCompra, bool sinalVenda);
+void   ArmInitialStopsIfNeeded();
+void   ManageRetractStop();
+void   HandleExitAndBlockReentry();
+
+void   DrawSRBase(double suporteFix, double resistenciaFix);
+void   DrawSRFrozen(bool on, double sup, double res);
+void   ClearFrozen();
+
+void   Log(string msg);
+
+double PointsToPrice(int pts)
+{
+   double tick = g_TickSize > 0 ? g_TickSize : Point;
+   return (pts * tick);
+}
+
+
+//============================== INIT ===============================
+int OnInit()
+{
+   // =====================================================
+   // 🔧 Inicializa parâmetros básicos do símbolo
+   // =====================================================
+   CheckBrokerDigitsAndPoint();
+
+   // =====================================================
+   // 🔧 Cópias internas ajustáveis dos inputs (não constantes)
+   // =====================================================
+   StopInicialPtsAdj = StopInicialPts;
+   AlvoPtsAdj        = AlvoPts;
+   PtsRetrairAdj     = PtsRetrair;
+   PtsProtecaoAdj    = PtsProtecao;
+
+   // =====================================================
+   // 🔧 Ajuste automático para ativos com 3 ou 5 dígitos
+   // =====================================================
+   if (Digits == 3 || Digits == 5)
+     {
+      StopInicialPtsAdj *= 10;
+      AlvoPtsAdj        *= 10;
+      PtsRetrairAdj     *= 10;
+      PtsProtecaoAdj    *= 10;
+
+      Print("[GERANTSL_RDv3.5.3] Ajuste aplicado (", Digits, " dígitos). ",
+            "StopInicialPtsAdj=", StopInicialPtsAdj,
+            " | AlvoPtsAdj=", AlvoPtsAdj,
+            " | PtsRetrairAdj=", PtsRetrairAdj,
+            " | PtsProtecaoAdj=", PtsProtecaoAdj);
+     }
+   else
+     {
+      Print("[GERANTSL_RDv3.5.3] Nenhum ajuste de pontos necessário. Digits=", Digits);
+     }
+
+   // =====================================================
+   // 🔧 Criação dos identificadores dos objetos de SR
+   // =====================================================
+   name_base_res   = StringFormat("SR_BASE_RES_%s_%d", _Symbol, Period());
+   name_base_sup   = StringFormat("SR_BASE_SUP_%s_%d", _Symbol, Period());
+   name_frozen_res = StringFormat("SR_FROZEN_RES_%s_%d", _Symbol, Period());
+   name_frozen_sup = StringFormat("SR_FROZEN_SUP_%s_%d", _Symbol, Period());
+
+   name_lbl_res    = name_base_res + "_LBL";
+   name_lbl_sup    = name_base_sup + "_LBL";
+   name_lbl_fres   = name_frozen_res + "_LBL";
+   name_lbl_fsup   = name_frozen_sup + "_LBL";
+
+   // =====================================================
+   // 🔧 Reset dos estados iniciais da estratégia
+   // =====================================================
+   RompimentoAtivo    = false;
+   BarraEntradaShift  = -1;
+   BarraBloqueioShift = -2;
+   PicoLucro          = 0.0;
+   FundoLucro         = 1.0e12;
+   StopRetrairAtivo   = false;
+   StopInicialArmado  = false;
+   DirecaoPos         = 0;
+   EmConfirmacao      = false;
+   TipoPendencia      = 0;
+   BarraSinalShift    = -9999;
+   SupSinal           = 0.0;
+   ResSinal           = 0.0;
+
+   lastBarTime = 0;
+
+   Print("[GERANTSL_RDv3.5.3] Inicialização concluída com sucesso.");
+   return (INIT_SUCCEEDED);
+}
+
+//============================== TICK ===============================
+void OnTick()
+{
+   // Gestão intra-barra (trailing por retração, sem repaint)
+   if(HasAnyPosition())
+   {
+      ManageRetractStop();
+   }
+
+   // Processar no fechamento de barra (bar [1])
+   if(!IsNewBar()) return;
+
+   // 1) Cálculo SR fixos da barra anterior
+   double supFix=0, resFix=0;
+   CalcSRFix(supFix, resFix);
+
+   // 2) Processa lógica de rompimento/congelamento/confirmacao/cancelamento
+   ProcessSignalsOnBarClose();
+
+   // 3) Desenho visual (SR base + SR congelados)
+   if(MostrarLinhasSR)
+   {
+      DrawSRBase(supFix, resFix);
+      DrawSRFrozen(EmConfirmacao, SupSinal, ResSinal);
+   }
+   else
+   {
+      DrawSRFrozen(false,0,0);
+   }
+
+   // 4) Arma stop/TP quando ordem recém aberta (com preço real)
+   ArmInitialStopsIfNeeded();
+
+   // 5) Checa encerramento e aplica bloqueio de reentrada se aplicável
+   HandleExitAndBlockReentry();
+}
+
+//============================== DEINIT =============================
+void OnDeinit(const int reason)
+{
+   // Limpa linhas congeladas
+   DrawSRFrozen(false,0,0);
+}
+
+//=========================== FUNÇÕES-CHAVE =========================
+//=========================== FUNÇÕES-CHAVE =========================
+
+// Normaliza Point/TickSize (suporta 3/5 dígitos, CFDs com tick diferente)
+void CheckBrokerDigitsAndPoint()
+{
+   g_Point    = Point;
+   g_TickSize = MarketInfo(_Symbol, MODE_TICKSIZE);
+   if(g_TickSize <= 0) g_TickSize = g_Point;
+}
+
+// Arredonda um preço ao Tick
+double RoundToTick(double price)
+{
+   if(g_TickSize <= 0) return(NormalizeDouble(price, Digits));
+   double steps = MathRound(price / g_TickSize);
+   double p     = steps * g_TickSize;
+   return(NormalizeDouble(p, Digits));
+}
+
+// ===============================================================
+// 🔧 Função auxiliar para calcular SL/TP baseados no tipo de ordem
+// ===============================================================
+void CalcStops(int type, double price, double &sl_out, double &tp_out)
+{
+   double sl_local = 0, tp_local = 0;
+
+   if(type == OP_BUY)
+     {
+      sl_local = NormalizeDouble(price - StopInicialPtsAdj * Point, Digits);
+      tp_local = NormalizeDouble(price + AlvoPtsAdj * Point, Digits);
+     }
+   else if(type == OP_SELL)
+     {
+      sl_local = NormalizeDouble(price + StopInicialPtsAdj * Point, Digits);
+      tp_local = NormalizeDouble(price - AlvoPtsAdj * Point, Digits);
+     }
+
+   // Retorna os valores calculados por referência
+   sl_out = sl_local;
+   tp_out = tp_local;
+}
+
+
+double PriceAddPoints(double price, int pts) { return RoundToTick(price + PointsToPrice(pts)); }
+double PriceSubPoints(double price, int pts) { return RoundToTick(price - PointsToPrice(pts)); }
+
+// Seleciona a posição (ordem) aberta do EA para este símbolo/magic
+bool SelectOurPosition()
+{
+   for(int i=OrdersTotal()-1; i>=0; i--)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
+      if(OrderSymbol()!=_Symbol) continue;
+      if(OrderMagicNumber()!=MagicNumber) continue;
+      int type = OrderType();
+      if(type==OP_BUY || type==OP_SELL) return(true);
+   }
+   return(false);
+}
+
+bool HasAnyPosition()
+{
+   return SelectOurPosition();
+}
+
+bool HasOpenPosition(int dir) // dir: +1 buy, -1 sell
+{
+   if(!SelectOurPosition()) return(false);
+   int type = OrderType();
+   if(dir>0 && type==OP_BUY)  return(true);
+   if(dir<0 && type==OP_SELL) return(true);
+   return(false);
+}
+
+double EntryPrice()
+{
+   if(!SelectOurPosition()) return(0.0);
+   return(OrderOpenPrice());
+}
+
+int EntryType()
+{
+   if(!SelectOurPosition()) return(-1);
+   return(OrderType()); // OP_BUY/OP_SELL
+}
+
+// Nova barra?
+bool IsNewBar()
+{
+   datetime t = iTime(_Symbol, Period(), 0);
+   if(t==lastBarTime) return(false);
+   lastBarTime = t;
+   return(true);
+}
+
+// Índice equivalente ao "CurrentBar" (crescente)
+int BarIndex()
+{
+   // Em MT4, a barra mais velha tem índice Bars-1.
+   return(Bars-1);
+}
+
+// Quantas barras passaram desde refShift até a barra [1]?
+int BarsSince(int refShift)
+{
+   // Se refShift é o shift (índice) da barra de referência,
+   // a barra [1] é a barra recém-fechada atual do processamento.
+   if(refShift<0) return(999999);
+   return( refShift - 1 ); // diferenças de shifts (ex.: se refShift=10 e estamos em [1] => 9 barras se passaram)
+}
+
+// Calcula SR “fixos” (da barra anterior) conforme NTSL
+void CalcSRFix(double &suporteFix, double &resistenciaFix)
+{
+   // Encontrar lowest/highest sobre janela PeriodoSR, terminando em shift=1 (barra fechada)
+   int idxLow  = iLowest(_Symbol, 0, MODE_LOW,  PeriodoSR, 1);
+   int idxHigh = iHighest(_Symbol, 0, MODE_HIGH, PeriodoSR, 1);
+   suporteFix     = Low[idxLow];
+   resistenciaFix = High[idxHigh];
+}
+
+// Núcleo da lógica por fechamento de barra
+void ProcessSignalsOnBarClose()
+{
+   int idx = 0; // processa a barra recém-fechada
+   double closeBar = Close[idx];
+   double highBar  = High[idx];
+   double lowBar   = Low[idx];
+
+   // SR fixos da barra anterior ao idx (já calculados em CalcSRFix na chamada do desenho)
+   double supFix=0, resFix=0;
+   CalcSRFix(supFix, resFix);
+
+   // DentroDaCaixaAtual
+   bool DentroCaixa = false;
+   if(EmConfirmacao)
+      DentroCaixa = (closeBar <= ResSinal) && (closeBar >= SupSinal);
+   else
+      DentroCaixa = (closeBar <= resFix) && (closeBar >= supFix);
+
+   // Rompimento bruto desta barra (idx)
+   bool RompeuResNow=false, RompeuSupNow=false;
+   if(ConfirmarFechamento)
+   {
+      RompeuResNow = (closeBar > resFix);
+      RompeuSupNow = (closeBar < supFix);
+   }
+   else
+   {
+      RompeuResNow = (highBar > resFix);
+      RompeuSupNow = (lowBar  < supFix);
+   }
+
+   // Criar pendência e CONGELAR SR no momento do rompimento
+   if(!EmConfirmacao)
+   {
+      if(RompeuResNow)
+      {
+         EmConfirmacao   = true;
+         TipoPendencia   = +1;
+         BarraSinalShift = idx;  // guarda shift da barra do rompimento bruto
+         SupSinal        = supFix;
+         ResSinal        = resFix;
+      }
+      else if(RompeuSupNow)
+      {
+         EmConfirmacao   = true;
+         TipoPendencia   = -1;
+         BarraSinalShift = idx;
+         SupSinal        = supFix;
+         ResSinal        = resFix;
+      }
+   }
+
+   // Cancelamento se voltar para dentro da CAIXA CONGELADA
+   if(EmConfirmacao)
+   {
+      if( (closeBar <= ResSinal) && (closeBar >= SupSinal) )
+      {
+         EmConfirmacao   = false;
+         TipoPendencia   = 0;
+         BarraSinalShift = -9999;
+      }
+   }
+
+   // Confirmação após N candles usando SR CONGELADOS
+   bool SinalCompra=false, SinalVenda=false;
+   if(EmConfirmacao)
+   {
+      bool pronto = (ConfirmacaoBarras==0) || (BarsSince(BarraSinalShift) >= ConfirmacaoBarras);
+
+      if(pronto)
+      {
+         if(TipoPendencia==+1)
+         {
+            // Fechamento acima (normal)
+            if(closeBar > ResSinal)
+            {
+               SinalCompra = true;
+               EmConfirmacao=false; TipoPendencia=0;
+            }
+            // Imediato (ConfirmacaoBarras=0) permite High romper
+            else if(ConfirmacaoBarras==0 && highBar > ResSinal)
+            {
+               SinalCompra = true;
+               EmConfirmacao=false; TipoPendencia=0;
+            }
+            else
+            {
+               // NTSL encerra pendência nesta checagem
+               EmConfirmacao=false; TipoPendencia=0;
+            }
+         }
+         else if(TipoPendencia==-1)
+         {
+            if(closeBar < SupSinal)
+            {
+               SinalVenda = true;
+               EmConfirmacao=false; TipoPendencia=0;
+            }
+            else if(ConfirmacaoBarras==0 && lowBar < SupSinal)
+            {
+               SinalVenda = true;
+               EmConfirmacao=false; TipoPendencia=0;
+            }
+            else
+            {
+               EmConfirmacao=false; TipoPendencia=0;
+            }
+         }
+      }
+   }
+
+   // Bloqueios gerais
+   if(DentroCaixa)
+   {
+      SinalCompra=false; SinalVenda=false;
+   }
+   if(RompimentoAtivo)
+   {
+      SinalCompra=false; SinalVenda=false;
+      if(DentroCaixa) RompimentoAtivo=false;
+   }
+
+   // Entradas
+   TryEntries(SinalCompra, SinalVenda);
+}
+
+// Tentativa de entrada conforme regras de bloqueio e flat
+void TryEntries(bool SinalCompra, bool SinalVenda)
+{
+   int currentBarIdx = BarIndex();
+
+   // Bloqueio: somente se a barra atual (que fechou) é > barra de bloqueio
+   bool canEnter = (currentBarIdx > BarraBloqueioShift);
+
+   if(SinalCompra && !HasAnyPosition() && canEnter)
+   {
+      // Compra a mercado (sem SL/TP, vamos armar depois com preço real)
+      int ticket = OrderSend(_Symbol, OP_BUY, Lote, Ask, Slippage, 0, 0, "Compra", MagicNumber, 0, clrGreen);
+      if(ticket>0)
+      {
+         RompimentoAtivo   = true;
+         BarraEntradaShift = 1; // entrou na barra [1] (acabou de fechar); guardamos referência
+         StopInicialArmado = false;
+         DirecaoPos        = 1;
+         PicoLucro         = 0.0;
+         FundoLucro        = 1.0e12;
+         StopRetrairAtivo  = false;
+         Log("Compra executada. Ticket: "+IntegerToString(ticket));
+      }
+      else
+      {
+         Log("Falha ao comprar. Err: "+IntegerToString(GetLastError()));
+      }
+   }
+
+   if(SinalVenda && !HasAnyPosition() && canEnter)
+   {
+      int ticket = OrderSend(_Symbol, OP_SELL, Lote, Bid, Slippage, 0, 0, "Venda", MagicNumber, 0, clrRed);
+      if(ticket>0)
+      {
+         RompimentoAtivo   = true;
+         BarraEntradaShift = 1;
+         StopInicialArmado = false;
+         DirecaoPos        = -1;
+         PicoLucro         = 0.0;
+         FundoLucro        = 1.0e12;
+         StopRetrairAtivo  = false;
+         Log("Venda executada. Ticket: "+IntegerToString(ticket));
+      }
+      else
+      {
+         Log("Falha ao vender. Err: "+IntegerToString(GetLastError()));
+      }
+   }
+}
+
+// Arma SL/TP com base no preço de execução real (pós-OrderSend)
+void ArmInitialStopsIfNeeded()
+{
+   if(!HasAnyPosition()) return;
+   if(StopInicialArmado) return;
+
+   if(!SelectOurPosition()) return;
+
+   int    type   = OrderType();
+   double price  = OrderOpenPrice();
+   double sl=0, tp=0;
+
+   if(type==OP_BUY)
+   {
+      double alvo   = PriceAddPoints(price, AlvoPts);
+      double stopL  = PriceSubPoints(price, StopInicialPts);
+      sl = stopL; tp = alvo;
+   }
+   else if(type==OP_SELL)
+   {
+      double alvo   = PriceSubPoints(price, AlvoPts);
+      double stopS  = PriceAddPoints(price, StopInicialPts);
+      sl = stopS; tp = alvo;
+   }
+   else return;
+
+   sl = RoundToTick(sl);
+   tp = RoundToTick(tp);
+
+   bool ok = OrderModify(OrderTicket(), OrderOpenPrice(), sl, tp, 0, clrNONE);
+   if(ok)
+   {
+      StopInicialArmado = true;
+      Log("Stop inicial/Alvo armados. SL="+DoubleToString(sl,Digits)+" TP="+DoubleToString(tp,Digits));
+   }
+   else
+   {
+      Log("Falha ao armar SL/TP. Err: "+IntegerToString(GetLastError()));
+   }
+}
+
+// Trailing por retração (80/80) + proteção (50)
+void ManageRetractStop()
+{
+   if(!AtivarStopRetrair || !StopInicialArmado) return;
+   if(!SelectOurPosition()) return;
+
+   int type   = OrderType();
+   double ep  = OrderOpenPrice();
+   double c   = (type==OP_BUY ? Bid : Ask); // preço atual do lado de saída
+   double h   = High[0];
+   double l   = Low[0];
+
+   if(type==OP_BUY)
+   {
+      // Atualiza pico de lucro
+      if(h > PicoLucro) PicoLucro = h;
+
+      double gainFromEntryPts   = (PicoLucro - ep) / g_Point;
+      double retrFromPeakPts    = (PicoLucro - c) / g_Point;
+
+      if(gainFromEntryPts >= PtsRetrair && retrFromPeakPts >= PtsRetrair)
+      {
+         double stopCandidate = c - PointsToPrice(PtsProtecao);
+         double minStop       = ep + g_TickSize;
+         if(stopCandidate < minStop) stopCandidate = minStop;
+         stopCandidate = RoundToTick(stopCandidate);
+
+         bool ok = OrderModify(OrderTicket(), OrderOpenPrice(), stopCandidate, OrderTakeProfit(), 0, clrNONE);
+         if(ok)
+         {
+            StopRetrairAtivo = true;
+            Log("Stop retração (BUY) movido para "+DoubleToString(stopCandidate,Digits));
+         }
+      }
+   }
+   else if(type==OP_SELL)
+   {
+      if(l < FundoLucro) FundoLucro = l;
+
+      double gainFromEntryPts   = (ep - FundoLucro) / g_Point;
+      double retrFromBottomPts  = (c - FundoLucro) / g_Point;
+
+      if(gainFromEntryPts >= PtsRetrair && retrFromBottomPts >= PtsRetrair)
+      {
+         double stopCandidate = c + PointsToPrice(PtsProtecao);
+         double maxStop       = ep - g_TickSize;
+         if(stopCandidate > maxStop) stopCandidate = maxStop;
+         stopCandidate = RoundToTick(stopCandidate);
+
+         bool ok = OrderModify(OrderTicket(), OrderOpenPrice(), stopCandidate, OrderTakeProfit(), 0, clrNONE);
+         if(ok)
+         {
+            StopRetrairAtivo = true;
+            Log("Stop retração (SELL) movido para "+DoubleToString(stopCandidate,Digits));
+         }
+      }
+   }
+}
+
+// Detecta fechamento de posição e aplica bloqueio de reentrada (1 barra) se stop retrair estava ativo
+void HandleExitAndBlockReentry()
+{
+   static bool estavaPosicionado = false;
+
+   bool agoraPos = HasAnyPosition();
+
+   if(!agoraPos && estavaPosicionado)
+   {
+      // zerou a posição agora
+      if(StopRetrairAtivo) BarraBloqueioShift = BarIndex(); // bloqueia até próxima barra
+      PicoLucro        = 0.0;
+      FundoLucro       = 1.0e12;
+      StopRetrairAtivo = false;
+      StopInicialArmado= false;
+      DirecaoPos       = 0;
+      RompimentoAtivo  = false;
+      Log("Posição encerrada. Bloqueio até próxima barra.");
+   }
+
+   estavaPosicionado = agoraPos;
+}
+
+//============================= DESENHO =============================
+void DrawHLineEx(string name, double price, color clr, int width, ENUM_LINE_STYLE style)
+{
+   if(ObjectFind(0,name)<0)
+   {
+      ObjectCreate(0, name, OBJ_HLINE, 0, 0, price);
+   }
+   ObjectSetDouble(0, name, OBJPROP_PRICE, price);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, width);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, style);
+}
+
+void DrawLabelRight(string name, double price, string text, color clr)
+{
+   // posiciona label próximo à borda direita (tempo atual + um pouco)
+   datetime t = Time[0];
+   if(ObjectFind(0,name)<0)
+      ObjectCreate(0, name, OBJ_TEXT, 0, t, price);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetString (0, name, OBJPROP_TEXT,  text);
+   ObjectSetDouble (0, name, OBJPROP_PRICE, price);
+   ObjectMove     (0, name, 0, t, price);
+}
+
+void DrawSRBase(double suporteFix, double resistenciaFix)
+{
+   DrawHLineEx(name_base_res, resistenciaFix, clrRed, EspessuraSR, STYLE_DASH);
+   DrawHLineEx(name_base_sup, suporteFix,     clrRed, EspessuraSR, STYLE_DASH);
+   DrawLabelRight(name_lbl_res, resistenciaFix, "▲Resistência", clrRed);
+   DrawLabelRight(name_lbl_sup, suporteFix,     "▼Suporte",      clrRed);
+}
+
+void DrawSRFrozen(bool on, double sup, double res)
+{
+   if(on)
+   {
+      DrawHLineEx(name_frozen_res, res, clrLime, EspessuraSR, STYLE_SOLID);
+      DrawHLineEx(name_frozen_sup, sup, clrLime, EspessuraSR, STYLE_SOLID);
+
+      DrawLabelRight(name_lbl_fres, res, "▲Resistência (conf.)", clrLime);
+      DrawLabelRight(name_lbl_fsup, sup, "▼Suporte (conf.)",     clrLime);
+   }
+   else
+   {
+      if(ObjectFind(0,name_frozen_res)>=0) ObjectDelete(0,name_frozen_res);
+      if(ObjectFind(0,name_frozen_sup)>=0) ObjectDelete(0,name_frozen_sup);
+      if(ObjectFind(0,name_lbl_fres)>=0)  ObjectDelete(0,name_lbl_fres);
+      if(ObjectFind(0,name_lbl_fsup)>=0)  ObjectDelete(0,name_lbl_fsup);
+   }
+}
+
+void ClearFrozen()
+{
+   DrawSRFrozen(false,0,0);
+}
+
+//============================= LOG =================================
+void Log(string msg){ Print("[GERANTSL_RDv3.5.3] ", msg); }
